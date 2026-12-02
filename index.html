@@ -89,6 +89,23 @@
         clip-path: url(#screenClip);
     }
 
+    /* Status message (autoplay blocked / video failed to load) */
+    #videoMessage {
+        display: none;
+        position: absolute;
+        left: 50%;
+        bottom: 6%;
+        transform: translateX(-50%);
+        z-index: 5;
+        padding: 6px 14px;
+        border-radius: 999px;
+        background: rgba(0, 0, 0, 0.7);
+        color: #fff;
+        font: 14px/1.2 system-ui, sans-serif;
+        pointer-events: none;
+        white-space: nowrap;
+    }
+
     /* Overlay layer: sits on top of the video and centres the SVG */
     .overlay-layer {
         position: absolute;
@@ -139,6 +156,9 @@
     <video id="video" autoplay muted loop playsinline>
         <source src="video.mp4" type="video/mp4">
     </video>
+
+    <!-- Shown only if the video can't start or load -->
+    <div id="videoMessage"></div>
 
     <!-- Haze over the video (cropped to the barrel shape) -->
     <div class="haze-layer">
@@ -320,6 +340,77 @@ function updateGlow() {
 }
 
 updateGlow();
+
+
+// ===================================
+// VIDEO PLAYBACK
+// ===================================
+//
+// The video has no controls, so nothing can start it by hand. This makes
+// sure it starts on its own, and if the browser blocks autoplay, it starts
+// on the first click, tap or key press instead. If the file can't be
+// loaded at all, a message is shown on the screen.
+
+const videoMessage = document.getElementById("videoMessage");
+
+function showVideoMessage(text) {
+    videoMessage.textContent = text;
+    videoMessage.style.display = "block";
+}
+
+function hideVideoMessage() {
+    videoMessage.style.display = "none";
+}
+
+// Muted is required for autoplay in most browsers
+video.muted = true;
+video.defaultMuted = true;
+video.playsInline = true;
+
+const START_EVENTS = ["pointerdown", "keydown", "touchstart"];
+
+function startOnInteraction() {
+    showVideoMessage("Click or tap to play");
+
+    const kick = () => {
+        video.play().then(() => {
+            START_EVENTS.forEach(e => window.removeEventListener(e, kick));
+            hideVideoMessage();
+        }).catch(() => {});
+    };
+
+    START_EVENTS.forEach(e => window.addEventListener(e, kick));
+}
+
+function startVideo() {
+    const attempt = video.play();
+    if (attempt && attempt.catch) {
+        attempt.catch(error => {
+            console.warn("Autoplay was blocked:", error);
+            startOnInteraction();
+        });
+    }
+}
+
+video.addEventListener("playing", hideVideoMessage);
+
+// A failed <source> reports its error on the source, not on the video
+video.querySelector("source").addEventListener("error", () => {
+    console.error("video.mp4 could not be loaded (file missing, wrong name " +
+        "or letter case, or a codec the browser can't play)");
+    showVideoMessage("video.mp4 could not be loaded");
+});
+
+video.addEventListener("error", () => {
+    console.error("Video error:", video.error);
+    showVideoMessage("Video error (see console)");
+});
+
+if (video.readyState >= 2) {
+    startVideo();
+} else {
+    video.addEventListener("canplay", startVideo, { once: true });
+}
 
 
 // ===================================
