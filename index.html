@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dynamic TV Glow</title>
+
+<style>
+    body {
+        margin: 0;
+        height: 100vh;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        background: #080808;
+        overflow: hidden;
+    }
+
+    .tv {
+        position: relative;
+        width: 640px;
+        max-width: 85vw;
+        aspect-ratio: 16 / 9;
+
+        /* Overlay SVG width as a % of the screen width (also set from JS) */
+        --svg-size: 35%;
+
+        /* Glow around the video (set from JS) */
+        --glow-opacity: 0.9;
+
+        /* Haze over the video (set from JS) */
+        --haze-blur: 24px;
+        --haze-colour: 0.6;
+        --haze-clear: 30%;
+    }
+
+    /* Ambient glow canvas: sits BEHIND the video, spilling out around it */
+    #glowCanvas {
+        position: absolute;
+        width: 105%;
+        height: 105%;
+        left: -2.5%;
+        top: -2.5%;
+        filter: blur(55px);
+        opacity: var(--glow-opacity);
+        z-index: 1;
+    }
+
+    /* Haze layer: sits ON TOP of the video, cropped to the same barrel shape.
+       It blurs the video itself (backdrop-filter) and adds a colour wash.
+       The mask keeps the centre clear and makes the edges hazy. */
+    .haze-layer {
+        position: absolute;
+        inset: 0;
+        z-index: 3;
+        pointer-events: none;
+        clip-path: url(#screenClip);
+        -webkit-backdrop-filter: blur(var(--haze-blur));
+        backdrop-filter: blur(var(--haze-blur));
+        -webkit-mask-image: radial-gradient(
+            ellipse closest-side at center,
+            transparent 0%,
+            transparent var(--haze-clear),
+            black 100%
+        );
+        mask-image: radial-gradient(
+            ellipse closest-side at center,
+            transparent 0%,
+            transparent var(--haze-clear),
+            black 100%
+        );
+    }
+
+    #hazeCanvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        opacity: var(--haze-colour);
+    }
+
+    /* Video screen */
+    video {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        z-index: 2;
+        clip-path: url(#screenClip);
+    }
+
+    /* Overlay layer: sits on top of the video and centres the SVG */
+    .overlay-layer {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 4;
+        pointer-events: none;
+    }
+
+    /* Barrel-warped SVG (WebGL canvas) */
+    #svgCanvas {
+        width: var(--svg-size);
+        height: auto;
+        max-height: 100%;
+        object-fit: contain;
+    }
+
+    /* Plain fallback SVG, used only if WebGL warping isn't possible */
+    #fallbackSvg {
+        display: none;
+        width: var(--svg-size);
+        height: auto;
+        max-height: 100%;
+        object-fit: contain;
+        clip-path: url(#screenClip);
+    }
+
+</style>
+</head>
+
+<body>
+
+<!-- SVG clipping path -->
+<svg width="0" height="0" style="position:absolute">
+    <defs>
+        <clipPath id="screenClip" clipPathUnits="objectBoundingBox">
+            <path id="screenPath"/>
+        </clipPath>
+    </defs>
+</svg>
+
+<div class="tv" id="tv">
+
+    <canvas id="glowCanvas"></canvas>
+
+    <video id="video" autoplay muted loop playsinline>
+        <source src="video.mp4" type="video/mp4">
+    </video>
+
+    <!-- Haze over the video (cropped to the barrel shape) -->
+    <div class="haze-layer">
+        <canvas id="hazeCanvas" width="320" height="180"></canvas>
+    </div>
+
+    <!-- SVG overlay (always on top of the video, centred) -->
+    <div class="overlay-layer">
+        <canvas id="svgCanvas" width="2" height="2"></canvas>
+        <img id="fallbackSvg" src="image.svg" alt="">
+    </div>
+
+</div>
+
+<script>
+
+// ===================================
+// SETTINGS
+// ===================================
+
+// Overlay SVG path
+const SVG_SRC = "image.svg";
+
+// Overlay SVG size, as a % of the screen width (e.g. 20 = small, 60 = large)
+const SVG_SIZE = 85;
+
+// Adjust screen curvature here (0–15).
+// Used for both the video crop and the SVG distortion.
+const CURVATURE = 8;
+
+// Glow around the outside of the video (0 = off, 1 = full)
+const GLOW_OPACITY = 0.9;
+
+// Haze over the video, cropped to the barrel shape:
+// how strongly the video itself is blurred (pixels)
+const HAZE_BLUR = 24;
+
+// how strong the colour wash over the video is (0–1)
+const HAZE_COLOUR = 0.2;
+
+// how far the haze reaches in from the edges (0–100).
+// Low = thin haze at the edges, 100 = the whole video is obscured.
+const HAZE_COVERAGE = 70;
+
+
+// ===================================
+// VIDEO & AMBIENT GLOW
+// ===================================
+
+// Optional: change on the fly from the console, e.g. setHaze(30, 0.8, 100)
+function setHaze(blurPx, colour, coverage) {
+    const el = document.getElementById("tv");
+    el.style.setProperty("--haze-blur", blurPx + "px");
+    el.style.setProperty("--haze-colour", colour);
+    el.style.setProperty("--haze-clear", (100 - coverage) + "%");
+}
+
+document.getElementById("tv").style.setProperty("--glow-opacity", GLOW_OPACITY);
+setHaze(HAZE_BLUR, HAZE_COLOUR, HAZE_COVERAGE);
+
+// Canvas for the colour wash over the video, plus a tiny 16 x 16 canvas
+// that is scaled up smoothly so the wash has no visible blocks
+const hazeCanvas = document.getElementById("hazeCanvas");
+const hazeCtx = hazeCanvas.getContext("2d");
+const tinyCanvas = document.createElement("canvas");
+const tinyCtx = tinyCanvas.getContext("2d");
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("glowCanvas");
+const ctx = canvas.getContext("2d");
+
+// Sampling canvas
+const sampleCanvas = document.createElement("canvas");
+const sampleCtx = sampleCanvas.getContext("2d", {
+    willReadFrequently: true
+});
+
+// Sample 16 x 16 grid
+const GRID = 16;
+
+sampleCanvas.width = GRID;
+sampleCanvas.height = GRID;
+
+tinyCanvas.width = GRID;
+tinyCanvas.height = GRID;
+
+// Set output canvas resolution
+const m = 1;
+canvas.width = 320 * m;
+canvas.height = 180 * m;
+
+// Smooth colour transitions
+let currentColours = Array(GRID * GRID).fill(null);
+
+// Update ambient glow
+function updateGlow() {
+
+    if (video.readyState >= 2) {
+
+        try {
+
+            // Sample current video frame
+            sampleCtx.drawImage(
+                video,
+                0, 0,
+                GRID,
+                GRID
+            );
+
+            const pixels = sampleCtx.getImageData(
+                0, 0,
+                GRID,
+                GRID
+            ).data;
+
+            // Extract regional colours
+            for (let i = 0; i < GRID * GRID; i++) {
+
+                const index = i * 4;
+
+                const target = [
+                    pixels[index],
+                    pixels[index + 1],
+                    pixels[index + 2]
+                ];
+
+                // Smooth transitions between frames
+                if (!currentColours[i]) {
+                    currentColours[i] = target;
+                } else {
+                    currentColours[i] = currentColours[i].map(
+                        (value, channel) =>
+                            value + (target[channel] - value) * 0.2
+                    );
+                }
+            }
+
+            // Draw the smoothed colours onto the haze canvas (scaled up smoothly)
+            const tinyData = tinyCtx.createImageData(GRID, GRID);
+            for (let i = 0; i < GRID * GRID; i++) {
+                tinyData.data[i * 4]     = Math.round(currentColours[i][0]);
+                tinyData.data[i * 4 + 1] = Math.round(currentColours[i][1]);
+                tinyData.data[i * 4 + 2] = Math.round(currentColours[i][2]);
+                tinyData.data[i * 4 + 3] = 255;
+            }
+            tinyCtx.putImageData(tinyData, 0, 0);
+            hazeCtx.imageSmoothingEnabled = true;
+            hazeCtx.imageSmoothingQuality = "high";
+            hazeCtx.drawImage(tinyCanvas, 0, 0, hazeCanvas.width, hazeCanvas.height);
+
+            // Draw sampled colours onto glow canvas
+            const cellWidth = canvas.width / GRID;
+            const cellHeight = canvas.height / GRID;
+
+            for (let y = 0; y < GRID; y++) {
+                for (let x = 0; x < GRID; x++) {
+
+                    const i = y * GRID + x;
+                    const [r, g, b] = currentColours[i];
+
+                    ctx.fillStyle =
+                        `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
+
+                    ctx.fillRect(
+                        x * cellWidth,
+                        y * cellHeight,
+                        cellWidth,
+                        cellHeight
+                    );
+                }
+            }
+
+        } catch (error) {
+            console.warn("Video sampling error:", error);
+        }
+    }
+
+    requestAnimationFrame(updateGlow);
+}
+
+updateGlow();
+
+
+// ===================================
+// BARREL-SHAPED SCREEN CROP (VIDEO)
+// ===================================
+
+const screenPath = document.getElementById("screenPath");
+
+// i = how far each corner is pulled inward (0–0.075).
+// Edge midpoints always touch the edge of the box,
+// so the sides bulge outward like a CRT.
+const inset = Math.min(Math.max(CURVATURE, 0), 15) / 200;
+
+function updateCurvature() {
+
+    const i = inset;
+
+    screenPath.setAttribute("d", `
+        M ${i},${i}
+        Q 0.5,${-i} ${1 - i},${i}
+        Q ${1 + i},0.5 ${1 - i},${1 - i}
+        Q 0.5,${1 + i} ${i},${1 - i}
+        Q ${-i},0.5 ${i},${i}
+        Z
+    `);
+}
+
+updateCurvature();
+
+
+// ===================================
+// BARREL-DISTORTED SVG OVERLAY
+// ===================================
+//
+// How it works:
+//   1. The SVG is loaded as an image.
+//   2. It is rasterised onto a hidden 2D canvas at exactly the size it is
+//      displayed (x device pixel ratio), so it stays sharp at any size.
+//   3. That raster is uploaded to a WebGL texture and drawn through a barrel
+//      distortion shader.
+// Whenever the size changes, steps 2-3 are repeated from the vector source.
+
+const tv = document.getElementById("tv");
+const svgCanvas = document.getElementById("svgCanvas");
+const fallbackSvg = document.getElementById("fallbackSvg");
+
+tv.style.setProperty("--svg-size", SVG_SIZE + "%");
+
+// Loaded SVG and its shape
+const sourceSvg = new Image();
+let svgAspect = 1;
+
+// Hidden canvas used to rasterise the SVG
+const rasterCanvas = document.createElement("canvas");
+const rasterCtx = rasterCanvas.getContext("2d");
+
+// WebGL state
+let gl = null;
+let warpReady = false;
+
+// Optional: change size on the fly from the console, e.g. setSvgSize(50)
+function setSvgSize(percent) {
+    tv.style.setProperty("--svg-size", percent + "%");
+    renderSvg();
+}
+
+// Use the plain (clipped, not warped) SVG instead
+function showFallback(reason) {
+    console.warn("SVG warp unavailable, using plain SVG:", reason);
+    warpReady = false;
+    svgCanvas.style.display = "none";
+    fallbackSvg.style.display = "block";
+}
+
+// Convert the corner inset into a barrel strength for the shader, so the
+// warped SVG has the same corner inset as the video crop.
+// Corners land at a = 1 - 2*inset (in -1..1 coordinates).
+function barrelStrength() {
+    const a = 1 - 2 * inset;
+    const denom = 2 * a * a * a - 1;
+    return denom > 0 ? (1 - a) / denom : 0;
+}
+
+// One-time WebGL setup: shader program, quad and texture
+function initWebGL() {
+
+    gl = svgCanvas.getContext("webgl", { premultipliedAlpha: true });
+    if (!gl) throw new Error("WebGL not supported");
+
+    const vertexSrc = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+            vUv = aPos * 0.5 + 0.5;
+            gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+    `;
+
+    const fragmentSrc = `
+        precision mediump float;
+        varying vec2 vUv;
+        uniform sampler2D uTex;
+        uniform float uK;
+        void main() {
+            // Centred coordinates in -1..1
+            vec2 p = vUv * 2.0 - 1.0;
+            float r2 = dot(p, p);
+
+            // Barrel mapping: edge midpoints stay put, corners get pulled in
+            vec2 s = p * (1.0 + uK * r2) / (1.0 + uK);
+
+            // Outside the source = transparent (this makes the barrel shape)
+            float m = max(abs(s.x), abs(s.y));
+            float a = 1.0 - smoothstep(0.99, 1.0, m);
+
+            vec4 c = texture2D(uTex, clamp(s * 0.5 + 0.5, 0.0, 1.0));
+            gl_FragColor = vec4(c.rgb * c.a * a, c.a * a);
+        }
+    `;
+
+    function compile(type, src) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, src);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            throw new Error(gl.getShaderInfoLog(shader));
+        }
+        return shader;
+    }
+
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, vertexSrc));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragmentSrc));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program));
+    }
+    gl.useProgram(program);
+
+    // Full-canvas quad
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+        gl.STATIC_DRAW
+    );
+    const aPos = gl.getAttribLocation(program, "aPos");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    // Texture settings
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    gl.uniform1i(gl.getUniformLocation(program, "uTex"), 0);
+    gl.uniform1f(gl.getUniformLocation(program, "uK"), barrelStrength());
+
+    gl.clearColor(0, 0, 0, 0);
+}
+
+// Rasterise the SVG at the current display size and draw it warped
+function renderSvg() {
+
+    if (!warpReady) return;
+
+    try {
+
+        // Displayed width in CSS pixels, scaled for sharpness (capped for speed)
+        const cssWidth = svgCanvas.getBoundingClientRect().width || 512;
+        const dpr = window.devicePixelRatio || 1;
+        const w = Math.max(2, Math.min(Math.round(cssWidth * dpr * 1.5), 2048));
+        const h = Math.max(2, Math.round(w / svgAspect));
+
+        // Rasterise the vector SVG at that size
+        if (rasterCanvas.width !== w || rasterCanvas.height !== h) {
+            rasterCanvas.width = w;
+            rasterCanvas.height = h;
+        }
+        rasterCtx.clearRect(0, 0, w, h);
+        rasterCtx.drawImage(sourceSvg, 0, 0, w, h);
+
+        // Match the WebGL canvas to the raster
+        if (svgCanvas.width !== w || svgCanvas.height !== h) {
+            svgCanvas.width = w;
+            svgCanvas.height = h;
+        }
+        gl.viewport(0, 0, w, h);
+
+        // Upload (throws SecurityError if the SVG taints the canvas)
+        gl.texImage2D(
+            gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, rasterCanvas
+        );
+
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    } catch (error) {
+        showFallback(error);
+    }
+}
+
+// Load the SVG with CORS enabled so the canvas isn't tainted
+sourceSvg.crossOrigin = "anonymous";
+
+sourceSvg.onload = () => {
+    try {
+        // SVGs without a width/height or viewBox may report 0 size
+        svgAspect = (sourceSvg.naturalWidth && sourceSvg.naturalHeight)
+            ? sourceSvg.naturalWidth / sourceSvg.naturalHeight
+            : 1;
+
+        initWebGL();
+        warpReady = true;
+        renderSvg();
+    } catch (error) {
+        showFallback(error);
+    }
+};
+
+sourceSvg.onerror = () => showFallback("SVG failed to load with CORS");
+
+sourceSvg.src = SVG_SRC;
+
+// Re-render from the vector source whenever the screen size changes
+if ("ResizeObserver" in window) {
+    new ResizeObserver(() => renderSvg()).observe(tv);
+} else {
+    window.addEventListener("resize", renderSvg);
+}
+
+</script>
+
+</body>
+</html>
