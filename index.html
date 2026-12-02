@@ -103,7 +103,8 @@
         color: #fff;
         font: 14px/1.2 system-ui, sans-serif;
         pointer-events: none;
-        white-space: nowrap;
+        max-width: 90%;
+        text-align: center;
     }
 
     /* Overlay layer: sits on top of the video and centres the SVG */
@@ -396,14 +397,32 @@ video.addEventListener("playing", hideVideoMessage);
 
 // A failed <source> reports its error on the source, not on the video
 video.querySelector("source").addEventListener("error", () => {
-    console.error("video.mp4 could not be loaded (file missing, wrong name " +
-        "or letter case, or a codec the browser can't play)");
-    showVideoMessage("video.mp4 could not be loaded");
+    const h264 = video.canPlayType('video/mp4; codecs="avc1.640028, mp4a.40.2"');
+    console.error("video.mp4 could not be loaded. Browser H.264 support:",
+        h264 || "none");
+    showVideoMessage(
+        "video.mp4 could not be loaded. Browser H.264 support: " +
+        (h264 || "none") + ". Check the file name/folder, and that the " +
+        "server supports byte-range requests."
+    );
 });
 
 video.addEventListener("error", () => {
-    console.error("Video error:", video.error);
-    showVideoMessage("Video error (see console)");
+    const code = video.error ? video.error.code : "?";
+    const reasons = {
+        1: "playback was aborted",
+        2: "a network error interrupted the download",
+        3: "the browser can't decode this file (try 8-bit yuv420p H.264 + AAC audio)",
+        4: "the file format or codec isn't supported"
+    };
+    console.error("Video error", code, video.error && video.error.message);
+    showVideoMessage("Video error " + code + ": " + (reasons[code] || "unknown"));
+});
+
+// Log what the video actually contains once it has loaded
+video.addEventListener("loadedmetadata", () => {
+    console.log("Video loaded:", video.videoWidth + "x" + video.videoHeight,
+        "duration", video.duration.toFixed(1) + "s");
 });
 
 if (video.readyState >= 2) {
