@@ -6,90 +6,150 @@
 <title>Dynamic TV Glow</title>
 
 <style>
-    html, body {
+    body {
         margin: 0;
-        height: 100%;
+        height: 100vh;
+        display: flex;
+        justify-content: center;
+        align-items: center;
         background: #080808;
         overflow: hidden;
     }
 
-    .stage {
-        position: fixed;
-        inset: 0;
+    .tv {
+        position: relative;
+        width: 640px;
+        max-width: 85vw;
+        aspect-ratio: 16 / 9;
+
+        /* Overlay SVG width as a % of the screen width (also set from JS) */
+        --svg-size: 35%;
+
+        /* Glow around the video (set from JS) */
+        --glow-opacity: 0.9;
+
+        /* Haze over the video (set from JS) */
+        --haze-blur: 24px;
+        --haze-colour: 0.6;
+        --haze-clear: 30%;
     }
 
-    /* Ambient glow canvas: sits BEHIND the 3D TV and is positioned around it
-       from JavaScript, so the colours spill out past the TV's outline. */
+    /* Ambient glow canvas: sits BEHIND the video, spilling out around it */
     #glowCanvas {
         position: absolute;
-        left: 0;
-        top: 0;
-        width: 320px;
-        height: 180px;
+        width: 105%;
+        height: 105%;
+        left: -2.5%;
+        top: -2.5%;
         filter: blur(55px);
+        opacity: var(--glow-opacity);
         z-index: 1;
-        pointer-events: none;
-        visibility: hidden;
     }
 
-    /* 3D view (transparent background so the glow shows through) */
-    #glCanvas {
+    /* Haze layer: sits ON TOP of the video, cropped to the same barrel shape.
+       It blurs the video itself (backdrop-filter) and adds a colour wash.
+       The mask keeps the centre clear and makes the edges hazy. */
+    .haze-layer {
+        position: absolute;
+        inset: 0;
+        z-index: 3;
+        pointer-events: none;
+        clip-path: url(#screenClip);
+        -webkit-backdrop-filter: blur(var(--haze-blur));
+        backdrop-filter: blur(var(--haze-blur));
+        -webkit-mask-image: radial-gradient(
+            ellipse closest-side at center,
+            transparent 0%,
+            transparent var(--haze-clear),
+            black 100%
+        );
+        mask-image: radial-gradient(
+            ellipse closest-side at center,
+            transparent 0%,
+            transparent var(--haze-clear),
+            black 100%
+        );
+    }
+
+    #hazeCanvas {
         position: absolute;
         inset: 0;
         width: 100%;
         height: 100%;
+        opacity: var(--haze-colour);
+    }
+
+    /* Video screen */
+    video {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
         z-index: 2;
-        touch-action: none;
-        cursor: grab;
+        clip-path: url(#screenClip);
     }
 
-    #glCanvas.dragging {
-        cursor: grabbing;
-    }
-
-    /* Source video. It is never shown directly: its frames are copied onto
-       the TV's screen. It must stay inside the page (not display:none) so the
-       browser keeps decoding it. */
-    #video {
+    /* Overlay layer: sits on top of the video and centres the SVG */
+    .overlay-layer {
         position: absolute;
-        left: 0;
-        top: 0;
-        width: 2px;
-        height: 2px;
-        opacity: 0;
+        inset: 0;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 4;
         pointer-events: none;
     }
 
-    /* Error / help message */
-    #notice {
-        display: none;
-        position: absolute;
-        left: 50%;
-        bottom: 24px;
-        transform: translateX(-50%);
-        z-index: 3;
-        max-width: min(560px, 90vw);
-        padding: 10px 14px;
-        border-radius: 8px;
-        background: rgba(30, 30, 30, 0.92);
-        color: #ddd;
-        font: 14px/1.45 system-ui, sans-serif;
+    /* Barrel-warped SVG (WebGL canvas) */
+    #svgCanvas {
+        width: var(--svg-size);
+        height: auto;
+        max-height: 100%;
+        object-fit: contain;
     }
+
+    /* Plain fallback SVG, used only if WebGL warping isn't possible */
+    #fallbackSvg {
+        display: none;
+        width: var(--svg-size);
+        height: auto;
+        max-height: 100%;
+        object-fit: contain;
+        clip-path: url(#screenClip);
+    }
+
 </style>
 </head>
 
 <body>
 
-<div class="stage">
+<!-- SVG clipping path -->
+<svg width="0" height="0" style="position:absolute">
+    <defs>
+        <clipPath id="screenClip" clipPathUnits="objectBoundingBox">
+            <path id="screenPath"/>
+        </clipPath>
+    </defs>
+</svg>
+
+<div class="tv" id="tv">
 
     <canvas id="glowCanvas"></canvas>
-    <canvas id="glCanvas"></canvas>
 
-    <video id="video" autoplay muted loop playsinline crossorigin="anonymous">
+    <video id="video" autoplay muted loop playsinline>
         <source src="video.mp4" type="video/mp4">
     </video>
 
-    <div id="notice"></div>
+    <!-- Haze over the video (cropped to the barrel shape) -->
+    <div class="haze-layer">
+        <canvas id="hazeCanvas" width="320" height="180"></canvas>
+    </div>
+
+    <!-- SVG overlay (always on top of the video, centred) -->
+    <div class="overlay-layer">
+        <canvas id="svgCanvas" width="2" height="2"></canvas>
+        <img id="fallbackSvg" src="image.svg" alt="">
+    </div>
 
 </div>
 
@@ -99,24 +159,21 @@
 // SETTINGS
 // ===================================
 
-// 3D model of the TV (binary .fbx)
-const MODEL_SRC = "TV_80_Plastic.fbx";
-
 // Overlay SVG path
 const SVG_SRC = "image.svg";
 
-// Overlay SVG size, as a % of the screen width (e.g. 20 = small, 100 = full width)
+// Overlay SVG size, as a % of the screen width (e.g. 20 = small, 60 = large)
 const SVG_SIZE = 85;
 
 // Adjust screen curvature here (0–15).
 // Used for both the video crop and the SVG distortion.
 const CURVATURE = 8;
 
-// Glow around the outside of the TV (0 = off, 1 = full)
+// Glow around the outside of the video (0 = off, 1 = full)
 const GLOW_OPACITY = 0.9;
 
 // Haze over the video, cropped to the barrel shape:
-// how strongly the video itself is blurred (pixels, relative to a 640px-wide screen)
+// how strongly the video itself is blurred (pixels)
 const HAZE_BLUR = 24;
 
 // how strong the colour wash over the video is (0–1)
@@ -126,78 +183,32 @@ const HAZE_COLOUR = 0.2;
 // Low = thin haze at the edges, 100 = the whole video is obscured.
 const HAZE_COVERAGE = 70;
 
-// How the video fills the screen: "cover" (crop to fill),
-// "contain" (black bars) or "stretch"
-const SCREEN_FIT = "cover";
-
-// Colour of the TV's plastic body
-const BODY_COLOUR = "#cccccc";
-
-// How strongly the screen lights up the TV around it (0 = off, 1 = strong)
-const SCREEN_LIGHT = 0.6;
-
-// Strength of the reflection / sheen on the glass (0 = off, 1 = strong)
-const GLASS_REFLECTION = 1;
-
-// How much of the window the TV fills (0.1 – 1)
-const TV_SIZE = 0.7;
-
-// Starting camera angle, in degrees
-const START_YAW = -20;
-const START_PITCH = 6;
-
 
 // ===================================
-// SMALL HELPERS
+// VIDEO & AMBIENT GLOW
 // ===================================
-
-const stage = document.querySelector(".stage");
-const noticeEl = document.getElementById("notice");
-
-function showNotice(message) {
-    noticeEl.textContent = message;
-    noticeEl.style.display = "block";
-}
 
 // Optional: change on the fly from the console, e.g. setHaze(30, 0.8, 100)
-let hazeBlur = HAZE_BLUR;
-let hazeColour = HAZE_COLOUR;
-let hazeCoverage = HAZE_COVERAGE;
-
 function setHaze(blurPx, colour, coverage) {
-    hazeBlur = blurPx;
-    hazeColour = colour;
-    hazeCoverage = coverage;
+    const el = document.getElementById("tv");
+    el.style.setProperty("--haze-blur", blurPx + "px");
+    el.style.setProperty("--haze-colour", colour);
+    el.style.setProperty("--haze-clear", (100 - coverage) + "%");
 }
 
-// Optional: change on the fly from the console, e.g. setSvgSize(50)
-let svgSize = SVG_SIZE;
+document.getElementById("tv").style.setProperty("--glow-opacity", GLOW_OPACITY);
+setHaze(HAZE_BLUR, HAZE_COLOUR, HAZE_COVERAGE);
 
-function setSvgSize(percent) {
-    svgSize = percent;
-}
-
-// Corner inset of the barrel shape (0 – 0.075)
-const inset = Math.min(Math.max(CURVATURE, 0), 15) / 200;
-
-// Barrel strength for the SVG warp shader, chosen so the warped SVG's corners
-// are pulled in by the same amount as the screen crop.
-function barrelStrength() {
-    const a = 1 - 2 * inset;
-    const denom = 2 * a * a * a - 1;
-    return denom > 0 ? (1 - a) / denom : 0;
-}
-
-
-// ===================================
-// VIDEO, SAMPLING & AMBIENT GLOW
-// ===================================
+// Canvas for the colour wash over the video, plus a tiny 16 x 16 canvas
+// that is scaled up smoothly so the wash has no visible blocks
+const hazeCanvas = document.getElementById("hazeCanvas");
+const hazeCtx = hazeCanvas.getContext("2d");
+const tinyCanvas = document.createElement("canvas");
+const tinyCtx = tinyCanvas.getContext("2d");
 
 const video = document.getElementById("video");
-const glowCanvas = document.getElementById("glowCanvas");
-const glowCtx = glowCanvas.getContext("2d");
-
-glowCanvas.style.opacity = GLOW_OPACITY;
+const canvas = document.getElementById("glowCanvas");
+const ctx = canvas.getContext("2d");
 
 // Sampling canvas
 const sampleCanvas = document.createElement("canvas");
@@ -211,1059 +222,339 @@ const GRID = 16;
 sampleCanvas.width = GRID;
 sampleCanvas.height = GRID;
 
-// Tiny canvas holding the smoothed colours. It is uploaded to the GPU and
-// stretched smoothly over the screen as the colour wash.
-const tinyCanvas = document.createElement("canvas");
-const tinyCtx = tinyCanvas.getContext("2d");
 tinyCanvas.width = GRID;
 tinyCanvas.height = GRID;
 
 // Set output canvas resolution
 const m = 1;
-glowCanvas.width = 320 * m;
-glowCanvas.height = 180 * m;
+canvas.width = 320 * m;
+canvas.height = 180 * m;
 
 // Smooth colour transitions
 let currentColours = Array(GRID * GRID).fill(null);
 
-// Average colour of the picture (used to light up the TV body)
-let averageColour = [0, 0, 0];
-
-// Set when the glow colours changed and need uploading
-let washDirty = false;
-
+// Update ambient glow
 function updateGlow() {
 
-    if (video.readyState < 2) return;
+    if (video.readyState >= 2) {
 
-    try {
+        try {
 
-        // Sample current video frame
-        sampleCtx.drawImage(video, 0, 0, GRID, GRID);
+            // Sample current video frame
+            sampleCtx.drawImage(
+                video,
+                0, 0,
+                GRID,
+                GRID
+            );
 
-        const pixels = sampleCtx.getImageData(0, 0, GRID, GRID).data;
+            const pixels = sampleCtx.getImageData(
+                0, 0,
+                GRID,
+                GRID
+            ).data;
 
-        // Extract regional colours
-        for (let i = 0; i < GRID * GRID; i++) {
+            // Extract regional colours
+            for (let i = 0; i < GRID * GRID; i++) {
 
-            const index = i * 4;
+                const index = i * 4;
 
-            const target = [
-                pixels[index],
-                pixels[index + 1],
-                pixels[index + 2]
-            ];
+                const target = [
+                    pixels[index],
+                    pixels[index + 1],
+                    pixels[index + 2]
+                ];
 
-            // Smooth transitions between frames
-            if (!currentColours[i]) {
-                currentColours[i] = target;
-            } else {
-                currentColours[i] = currentColours[i].map(
-                    (value, channel) =>
-                        value + (target[channel] - value) * 0.2
-                );
-            }
-        }
-
-        // Draw sampled colours onto glow canvas, and the tiny wash canvas
-        const cellWidth = glowCanvas.width / GRID;
-        const cellHeight = glowCanvas.height / GRID;
-        const tinyData = tinyCtx.createImageData(GRID, GRID);
-        let sr = 0, sg = 0, sb = 0;
-
-        for (let y = 0; y < GRID; y++) {
-            for (let x = 0; x < GRID; x++) {
-
-                const i = y * GRID + x;
-                const [r, g, b] = currentColours[i];
-
-                glowCtx.fillStyle =
-                    `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
-
-                glowCtx.fillRect(
-                    x * cellWidth,
-                    y * cellHeight,
-                    cellWidth,
-                    cellHeight
-                );
-
-                tinyData.data[i * 4]     = Math.round(r);
-                tinyData.data[i * 4 + 1] = Math.round(g);
-                tinyData.data[i * 4 + 2] = Math.round(b);
-                tinyData.data[i * 4 + 3] = 255;
-
-                sr += r; sg += g; sb += b;
-            }
-        }
-
-        tinyCtx.putImageData(tinyData, 0, 0);
-
-        const n = GRID * GRID * 255;
-        averageColour = [sr / n, sg / n, sb / n];
-        washDirty = true;
-
-    } catch (error) {
-        console.warn("Video sampling error:", error);
-    }
-}
-
-
-// ===================================
-// FBX LOADER (binary FBX, no libraries needed)
-// ===================================
-
-async function inflate(bytes) {
-    const stream = new Blob([bytes]).stream()
-        .pipeThrough(new DecompressionStream("deflate"));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-function parseFBX(buffer) {
-
-    const u8 = new Uint8Array(buffer);
-    const dv = new DataView(buffer);
-
-    const magic = "Kaydara FBX Binary";
-    for (let i = 0; i < magic.length; i++) {
-        if (u8[i] !== magic.charCodeAt(i)) {
-            throw new Error("Not a binary FBX file (ASCII FBX is not supported).");
-        }
-    }
-
-    const version = dv.getUint32(23, true);
-    const wide = version >= 7500;          // 64-bit offsets in newer files
-    const headerSize = wide ? 25 : 13;
-    let pos = 27;
-
-    function ascii(start, length) {
-        let s = "";
-        for (let i = 0; i < length; i++) s += String.fromCharCode(u8[start + i]);
-        return s;
-    }
-
-    function readNode() {
-
-        let end, propCount;
-        if (wide) {
-            end = Number(dv.getBigUint64(pos, true));
-            propCount = Number(dv.getBigUint64(pos + 8, true));
-        } else {
-            end = dv.getUint32(pos, true);
-            propCount = dv.getUint32(pos + 4, true);
-        }
-
-        const nameLength = u8[pos + (wide ? 24 : 12)];
-
-        // Empty record = end of a list of children
-        if (end === 0) {
-            pos += headerSize;
-            return null;
-        }
-
-        const name = ascii(pos + headerSize, nameLength);
-        pos += headerSize + nameLength;
-
-        const props = [];
-
-        for (let i = 0; i < propCount; i++) {
-
-            const type = String.fromCharCode(u8[pos++]);
-
-            switch (type) {
-                case "Y": props.push(dv.getInt16(pos, true)); pos += 2; break;
-                case "C": props.push(u8[pos] !== 0); pos += 1; break;
-                case "I": props.push(dv.getInt32(pos, true)); pos += 4; break;
-                case "F": props.push(dv.getFloat32(pos, true)); pos += 4; break;
-                case "D": props.push(dv.getFloat64(pos, true)); pos += 8; break;
-                case "L": props.push(Number(dv.getBigInt64(pos, true))); pos += 8; break;
-
-                case "f": case "d": case "i": case "l": case "b": {
-                    // Arrays are decoded later, only if we need them
-                    const count = dv.getUint32(pos, true);
-                    const encoding = dv.getUint32(pos + 4, true);
-                    const byteLength = dv.getUint32(pos + 8, true);
-                    pos += 12;
-                    props.push({ isArray: true, type, count, encoding, start: pos, byteLength });
-                    pos += byteLength;
-                    break;
-                }
-
-                case "S": case "R": {
-                    const length = dv.getUint32(pos, true);
-                    pos += 4;
-                    props.push(type === "S" ? ascii(pos, length) : u8.subarray(pos, pos + length));
-                    pos += length;
-                    break;
-                }
-
-                default:
-                    throw new Error("Unknown FBX property type: " + type);
-            }
-        }
-
-        const children = [];
-        while (pos < end) {
-            const child = readNode();
-            if (!child) break;
-            children.push(child);
-        }
-        pos = end;
-
-        return { name, props, children };
-    }
-
-    async function readArray(prop) {
-
-        let bytes = u8.subarray(prop.start, prop.start + prop.byteLength);
-        if (prop.encoding === 1) bytes = await inflate(bytes);
-
-        const copy = bytes.slice().buffer;       // aligned copy
-        switch (prop.type) {
-            case "f": return new Float32Array(copy, 0, prop.count);
-            case "d": return new Float64Array(copy, 0, prop.count);
-            case "i": return new Int32Array(copy, 0, prop.count);
-            case "l": return Array.from(new BigInt64Array(copy, 0, prop.count), Number);
-            default:  return new Uint8Array(copy, 0, prop.count);
-        }
-    }
-
-    const nodes = [];
-    while (pos < u8.length - headerSize) {
-        const node = readNode();
-        if (!node) break;
-        nodes.push(node);
-    }
-
-    return { nodes, readArray };
-}
-
-const findChild = (node, name) => node.children.find(c => c.name === name);
-
-// Turn the FBX into flat triangle lists.
-// The file is Z-up with the TV facing +Y; we convert to WebGL's Y-up with the
-// TV facing +Z:  (x, y, z) -> (-x, z, y)  (a pure rotation, nothing mirrored).
-async function loadTriangles(fbx) {
-
-    const objects = fbx.nodes.find(n => n.name === "Objects");
-    const geometries = objects.children.filter(n =>
-        n.name === "Geometry" && findChild(n, "Vertices") && findChild(n, "PolygonVertexIndex")
-    );
-
-    if (!geometries.length) throw new Error("No mesh found in the FBX file.");
-
-    const positions = [];
-    const normals = [];
-
-    for (const geo of geometries) {
-
-        const V = await fbx.readArray(findChild(geo, "Vertices").props[0]);
-        const PVI = await fbx.readArray(findChild(geo, "PolygonVertexIndex").props[0]);
-
-        let N = null, NI = null, normalMapping = "";
-        const layer = findChild(geo, "LayerElementNormal");
-        if (layer) {
-            N = await fbx.readArray(findChild(layer, "Normals").props[0]);
-            const indexNode = findChild(layer, "NormalsIndex");
-            if (indexNode) NI = await fbx.readArray(indexNode.props[0]);
-            normalMapping = findChild(layer, "MappingInformationType").props[0];
-        }
-
-        const vertexOf = pv => (PVI[pv] < 0 ? ~PVI[pv] : PVI[pv]);
-
-        const emit = (a, b, c) => {
-
-            const pts = [a, b, c].map(pv => {
-                const v = vertexOf(pv);
-                return [-V[v * 3], V[v * 3 + 2], V[v * 3 + 1]];
-            });
-
-            // Face normal, used if the file has no normals
-            const e1 = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]];
-            const e2 = [pts[2][0] - pts[0][0], pts[2][1] - pts[0][1], pts[2][2] - pts[0][2]];
-            let fn = [
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0]
-            ];
-            const fl = Math.hypot(...fn) || 1;
-            fn = fn.map(x => x / fl);
-
-            [a, b, c].forEach((pv, k) => {
-                positions.push(...pts[k]);
-
-                if (N) {
-                    const byVertex = normalMapping === "ByVertice" || normalMapping === "ByVertex";
-                    const index = byVertex ? vertexOf(pv) : (NI ? NI[pv] : pv);
-                    normals.push(-N[index * 3], N[index * 3 + 2], N[index * 3 + 1]);
+                // Smooth transitions between frames
+                if (!currentColours[i]) {
+                    currentColours[i] = target;
                 } else {
-                    normals.push(...fn);
+                    currentColours[i] = currentColours[i].map(
+                        (value, channel) =>
+                            value + (target[channel] - value) * 0.2
+                    );
                 }
-            });
-        };
-
-        // Triangulate every polygon as a fan
-        let polygon = [];
-        for (let i = 0; i < PVI.length; i++) {
-            polygon.push(i);
-            if (PVI[i] < 0) {
-                for (let k = 1; k < polygon.length - 1; k++) {
-                    emit(polygon[0], polygon[k], polygon[k + 1]);
-                }
-                polygon = [];
             }
+
+            // Draw the smoothed colours onto the haze canvas (scaled up smoothly)
+            const tinyData = tinyCtx.createImageData(GRID, GRID);
+            for (let i = 0; i < GRID * GRID; i++) {
+                tinyData.data[i * 4]     = Math.round(currentColours[i][0]);
+                tinyData.data[i * 4 + 1] = Math.round(currentColours[i][1]);
+                tinyData.data[i * 4 + 2] = Math.round(currentColours[i][2]);
+                tinyData.data[i * 4 + 3] = 255;
+            }
+            tinyCtx.putImageData(tinyData, 0, 0);
+            hazeCtx.imageSmoothingEnabled = true;
+            hazeCtx.imageSmoothingQuality = "high";
+            hazeCtx.drawImage(tinyCanvas, 0, 0, hazeCanvas.width, hazeCanvas.height);
+
+            // Draw sampled colours onto glow canvas
+            const cellWidth = canvas.width / GRID;
+            const cellHeight = canvas.height / GRID;
+
+            for (let y = 0; y < GRID; y++) {
+                for (let x = 0; x < GRID; x++) {
+
+                    const i = y * GRID + x;
+                    const [r, g, b] = currentColours[i];
+
+                    ctx.fillStyle =
+                        `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
+
+                    ctx.fillRect(
+                        x * cellWidth,
+                        y * cellHeight,
+                        cellWidth,
+                        cellHeight
+                    );
+                }
+            }
+
+        } catch (error) {
+            console.warn("Video sampling error:", error);
         }
     }
 
-    return {
-        positions: new Float32Array(positions),
-        normals: new Float32Array(normals)
-    };
+    requestAnimationFrame(updateGlow);
 }
 
-// Split the mesh into the body and the screen.
-// The screen is the flat glass at the very front of the TV: the triangles that
-// face forward and sit on the front-most plane.
-function splitScreen(positions, normals) {
-
-    const triangleCount = positions.length / 9;
-
-    const min = [Infinity, Infinity, Infinity];
-    const max = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < positions.length; i += 3) {
-        for (let k = 0; k < 3; k++) {
-            min[k] = Math.min(min[k], positions[i + k]);
-            max[k] = Math.max(max[k], positions[i + k]);
-        }
-    }
-
-    const extent = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-    const tolerance = extent * 0.004;
-
-    const bodyPos = [], bodyNor = [];
-    const screenTris = [];
-
-    for (let t = 0; t < triangleCount; t++) {
-
-        const o = t * 9;
-        const p = k => [positions[o + k * 3], positions[o + k * 3 + 1], positions[o + k * 3 + 2]];
-        const a = p(0), b = p(1), c = p(2);
-
-        const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        const nx = e1[1] * e2[2] - e1[2] * e2[1];
-        const ny = e1[2] * e2[0] - e1[0] * e2[2];
-        const nz = e1[0] * e2[1] - e1[1] * e2[0];
-        const nl = Math.hypot(nx, ny, nz) || 1;
-
-        const frontFacing = nz / nl > 0.99;
-        const onFrontPlane = Math.min(a[2], b[2], c[2]) >= max[2] - tolerance;
-
-        if (frontFacing && onFrontPlane) {
-            screenTris.push([a, b, c]);
-        } else {
-            for (let i = 0; i < 9; i++) {
-                bodyPos.push(positions[o + i]);
-                bodyNor.push(normals[o + i]);
-            }
-        }
-    }
-
-    if (!screenTris.length) throw new Error("Couldn't find the screen in the model.");
-
-    // Screen rectangle
-    let sMinX = Infinity, sMaxX = -Infinity, sMinY = Infinity, sMaxY = -Infinity;
-    for (const tri of screenTris) {
-        for (const v of tri) {
-            sMinX = Math.min(sMinX, v[0]); sMaxX = Math.max(sMaxX, v[0]);
-            sMinY = Math.min(sMinY, v[1]); sMaxY = Math.max(sMaxY, v[1]);
-        }
-    }
-
-    const screenW = sMaxX - sMinX;
-    const screenH = sMaxY - sMinY;
-
-    // Screen vertices: position + 0-1 texture coordinates across the glass
-    const screenData = [];
-    for (const tri of screenTris) {
-        for (const v of tri) {
-            screenData.push(v[0], v[1], v[2], (v[0] - sMinX) / screenW, (v[1] - sMinY) / screenH);
-        }
-    }
-
-    return {
-        bodyPositions: new Float32Array(bodyPos),
-        bodyNormals: new Float32Array(bodyNor),
-        screenData: new Float32Array(screenData),
-        screenCentre: [(sMinX + sMaxX) / 2, (sMinY + sMaxY) / 2, max[2]],
-        screenAspect: screenW / screenH,
-        bboxMin: min,
-        bboxMax: max
-    };
-}
+updateGlow();
 
 
 // ===================================
-// WEBGL
+// BARREL-SHAPED SCREEN CROP (VIDEO)
 // ===================================
 
-const glCanvas = document.getElementById("glCanvas");
+const screenPath = document.getElementById("screenPath");
 
-const gl = glCanvas.getContext("webgl2", {
-    alpha: true,
-    premultipliedAlpha: true,
-    antialias: true
-});
+// i = how far each corner is pulled inward (0–0.075).
+// Edge midpoints always touch the edge of the box,
+// so the sides bulge outward like a CRT.
+const inset = Math.min(Math.max(CURVATURE, 0), 15) / 200;
 
-// ---- Shaders ----
+function updateCurvature() {
 
-const BODY_VERT = `#version 300 es
-in vec3 aPos;
-in vec3 aNormal;
-uniform mat4 uVP;
-out vec3 vNormal;
-out vec3 vWorld;
-void main() {
-    vNormal = aNormal;
-    vWorld = aPos;
-    gl_Position = uVP * vec4(aPos, 1.0);
-}`;
+    const i = inset;
 
-const BODY_FRAG = `#version 300 es
-precision highp float;
-in vec3 vNormal;
-in vec3 vWorld;
-uniform vec3 uCam;
-uniform vec3 uColour;          // plastic colour (linear)
-uniform vec3 uScreenColour;    // average picture colour (0-1)
-uniform vec3 uScreenCentre;
-uniform float uScreenLight;
-out vec4 outColour;
-void main() {
-    vec3 n = normalize(vNormal);
-    vec3 v = normalize(uCam - vWorld);
-
-    // Two fixed lights and a soft sky/ground ambient
-    vec3 l1 = normalize(vec3(-0.5, 0.8, 0.7));
-    vec3 l2 = normalize(vec3( 0.8, 0.1, 0.5));
-    float ambient = mix(0.06, 0.28, n.y * 0.5 + 0.5);
-    float d1 = max(dot(n, l1), 0.0);
-    float d2 = max(dot(n, l2), 0.0);
-    float spec = pow(max(dot(n, normalize(l1 + v)), 0.0), 30.0) * 0.18;
-
-    vec3 col = uColour * (ambient + 0.8 * d1 + 0.22 * d2 * vec3(0.8, 0.9, 1.0)) + vec3(spec);
-
-    // Light spilling from the screen onto the TV around it
-    vec3 toScreen = uScreenCentre - vWorld;
-    float dist = length(toScreen);
-    float facing = max(dot(n, toScreen / max(dist, 1e-4)), 0.0);
-    float falloff = exp(-dist * dist / (2.0 * 0.13 * 0.13));
-    vec3 screenLinear = pow(uScreenColour, vec3(2.2));
-    col += uColour * screenLinear * (uScreenLight * 2.2 * facing * falloff);
-
-    outColour = vec4(pow(col, vec3(1.0 / 2.2)), 1.0);
-}`;
-
-const SCREEN_VERT = `#version 300 es
-in vec3 aPos;
-in vec2 aUV;
-uniform mat4 uVP;
-out vec2 vUV;
-out vec3 vWorld;
-void main() {
-    vUV = aUV;
-    vWorld = aPos;
-    gl_Position = uVP * vec4(aPos, 1.0);
-}`;
-
-const SCREEN_FRAG = `#version 300 es
-precision highp float;
-in vec2 vUV;
-in vec3 vWorld;
-
-uniform sampler2D uVideo;
-uniform sampler2D uWash;
-uniform sampler2D uSvg;
-
-uniform float uHasVideo;
-uniform float uHasSvg;
-uniform vec2  uVideoScale;     // how the video is fitted to the glass
-uniform float uInset;          // barrel crop corner inset
-uniform float uK;              // barrel strength for the SVG warp
-uniform vec2  uSvgHalf;        // half size of the SVG box (screen units)
-uniform float uHazeClear;      // 0-1: radius where the haze starts
-uniform float uHazeColour;     // 0-1: strength of colour wash
-uniform float uHazeRadius;     // blur radius (video texture units)
-uniform float uHazeLod;        // mip level used for the blur
-uniform vec3  uCam;
-uniform float uGlass;
-
-out vec4 outColour;
-
-void main() {
-
-    vec2 uv = vUV;
-
-    // ---- Barrel-shaped screen crop (same curve as the original clip-path) ----
-    float i = uInset;
-    float s = clamp((uv.y - i) / (1.0 - 2.0 * i), 0.0, 1.0);
-    float t = clamp((uv.x - i) / (1.0 - 2.0 * i), 0.0, 1.0);
-    float left = i * (1.0 - 2.0 * s) * (1.0 - 2.0 * s);
-    float top  = i * (1.0 - 2.0 * t) * (1.0 - 2.0 * t);
-    float d = min(min(uv.x - left, 1.0 - left - uv.x), min(uv.y - top, 1.0 - top - uv.y));
-    float px = max(fwidth(uv.x), fwidth(uv.y));
-    float mask = smoothstep(0.0, px * 1.5, d);
-
-    // ---- Video ----
-    vec2 vuv = (uv - 0.5) * uVideoScale + 0.5;
-    float inside = step(0.0, min(vuv.x, vuv.y)) * step(max(vuv.x, vuv.y), 1.0);
-    vec3 col = texture(uVideo, clamp(vuv, 0.0, 1.0)).rgb * inside * uHasVideo;
-
-    // ---- Haze: blur + colour wash, stronger toward the edges ----
-    float r = length((uv - 0.5) * 2.0);
-    float haze = clamp((r - uHazeClear) / max(1.0 - uHazeClear, 1e-4), 0.0, 1.0);
-
-    if (haze > 0.0 && uHasVideo > 0.5) {
-        vec3 blur = textureLod(uVideo, clamp(vuv, 0.0, 1.0), uHazeLod).rgb;
-        float total = 1.0;
-        for (int k = 0; k < 8; k++) {
-            float a = float(k) * 0.785398;
-            vec2 o = vec2(cos(a), sin(a)) * uHazeRadius;
-            blur += textureLod(uVideo, clamp(vuv + o, 0.0, 1.0), uHazeLod).rgb;
-            total += 1.0;
-        }
-        for (int k = 0; k < 4; k++) {
-            float a = float(k) * 1.570796 + 0.785398;
-            vec2 o = vec2(cos(a), sin(a)) * uHazeRadius * 0.5;
-            blur += textureLod(uVideo, clamp(vuv + o, 0.0, 1.0), uHazeLod).rgb;
-            total += 1.0;
-        }
-        blur /= total;
-
-        vec3 wash = textureLod(uWash, clamp(vuv, 0.0, 1.0), 0.0).rgb;
-        vec3 hazed = mix(blur, wash, uHazeColour);
-        col = mix(col, hazed, haze);
-    }
-
-    // ---- SVG overlay, warped with the same barrel distortion ----
-    vec2 q = (uv - 0.5) / uSvgHalf;                      // -1..1 inside the SVG box
-    float r2 = dot(q, q);
-    vec2 sp = q * (1.0 + uK * r2) / (1.0 + uK);          // barrel mapping
-    float edge = max(abs(sp.x), abs(sp.y));
-    float boxAlpha = 1.0 - smoothstep(0.99, 1.0, edge);
-    vec4 svg = texture(uSvg, clamp(sp * 0.5 + 0.5, 0.0, 1.0));   // premultiplied
-    col = col * (1.0 - svg.a * boxAlpha * uHasSvg) + svg.rgb * boxAlpha * uHasSvg;
-
-    // ---- Outside the barrel shape: dark glass ----
-    vec3 dark = vec3(0.012);
-    col = mix(dark, col, mask);
-
-    // ---- Glass sheen ----
-    vec3 n = vec3(0.0, 0.0, 1.0);
-    vec3 v = normalize(uCam - vWorld);
-    float fres = pow(1.0 - max(dot(n, v), 0.0), 4.0);
-    vec3 l1 = normalize(vec3(-0.5, 0.8, 0.7));
-    float spec = pow(max(dot(n, normalize(l1 + v)), 0.0), 90.0) * 0.35;
-    col += vec3(uGlass) * (0.04 * fres + spec);
-
-    outColour = vec4(col, 1.0);
-}`;
-
-function compileShader(type, source) {
-    const shader = gl.createShader(type);
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        throw new Error(gl.getShaderInfoLog(shader));
-    }
-    return shader;
+    screenPath.setAttribute("d", `
+        M ${i},${i}
+        Q 0.5,${-i} ${1 - i},${i}
+        Q ${1 + i},0.5 ${1 - i},${1 - i}
+        Q 0.5,${1 + i} ${i},${1 - i}
+        Q ${-i},0.5 ${i},${i}
+        Z
+    `);
 }
 
-function createProgram(vertexSource, fragmentSource) {
+updateCurvature();
+
+
+// ===================================
+// BARREL-DISTORTED SVG OVERLAY
+// ===================================
+//
+// How it works:
+//   1. The SVG is loaded as an image.
+//   2. It is rasterised onto a hidden 2D canvas at exactly the size it is
+//      displayed (x device pixel ratio), so it stays sharp at any size.
+//   3. That raster is uploaded to a WebGL texture and drawn through a barrel
+//      distortion shader.
+// Whenever the size changes, steps 2-3 are repeated from the vector source.
+
+const tv = document.getElementById("tv");
+const svgCanvas = document.getElementById("svgCanvas");
+const fallbackSvg = document.getElementById("fallbackSvg");
+
+tv.style.setProperty("--svg-size", SVG_SIZE + "%");
+
+// Loaded SVG and its shape
+const sourceSvg = new Image();
+let svgAspect = 1;
+
+// Hidden canvas used to rasterise the SVG
+const rasterCanvas = document.createElement("canvas");
+const rasterCtx = rasterCanvas.getContext("2d");
+
+// WebGL state
+let gl = null;
+let warpReady = false;
+
+// Optional: change size on the fly from the console, e.g. setSvgSize(50)
+function setSvgSize(percent) {
+    tv.style.setProperty("--svg-size", percent + "%");
+    renderSvg();
+}
+
+// Use the plain (clipped, not warped) SVG instead
+function showFallback(reason) {
+    console.warn("SVG warp unavailable, using plain SVG:", reason);
+    warpReady = false;
+    svgCanvas.style.display = "none";
+    fallbackSvg.style.display = "block";
+}
+
+// Convert the corner inset into a barrel strength for the shader, so the
+// warped SVG has the same corner inset as the video crop.
+// Corners land at a = 1 - 2*inset (in -1..1 coordinates).
+function barrelStrength() {
+    const a = 1 - 2 * inset;
+    const denom = 2 * a * a * a - 1;
+    return denom > 0 ? (1 - a) / denom : 0;
+}
+
+// One-time WebGL setup: shader program, quad and texture
+function initWebGL() {
+
+    gl = svgCanvas.getContext("webgl", { premultipliedAlpha: true });
+    if (!gl) throw new Error("WebGL not supported");
+
+    const vertexSrc = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+            vUv = aPos * 0.5 + 0.5;
+            gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+    `;
+
+    const fragmentSrc = `
+        precision mediump float;
+        varying vec2 vUv;
+        uniform sampler2D uTex;
+        uniform float uK;
+        void main() {
+            // Centred coordinates in -1..1
+            vec2 p = vUv * 2.0 - 1.0;
+            float r2 = dot(p, p);
+
+            // Barrel mapping: edge midpoints stay put, corners get pulled in
+            vec2 s = p * (1.0 + uK * r2) / (1.0 + uK);
+
+            // Outside the source = transparent (this makes the barrel shape)
+            float m = max(abs(s.x), abs(s.y));
+            float a = 1.0 - smoothstep(0.99, 1.0, m);
+
+            vec4 c = texture2D(uTex, clamp(s * 0.5 + 0.5, 0.0, 1.0));
+            gl_FragColor = vec4(c.rgb * c.a * a, c.a * a);
+        }
+    `;
+
+    function compile(type, src) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, src);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            throw new Error(gl.getShaderInfoLog(shader));
+        }
+        return shader;
+    }
+
     const program = gl.createProgram();
-    gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vertexSource));
-    gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fragmentSource));
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, vertexSrc));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragmentSrc));
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
         throw new Error(gl.getProgramInfoLog(program));
     }
-    return program;
-}
+    gl.useProgram(program);
 
-function uniforms(program, names) {
-    const out = {};
-    for (const name of names) out[name] = gl.getUniformLocation(program, name);
-    return out;
-}
+    // Full-canvas quad
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+        gl.STATIC_DRAW
+    );
+    const aPos = gl.getAttribLocation(program, "aPos");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
-// ---- Tiny matrix helpers (column-major) ----
-
-function perspective(fovY, aspect, near, far) {
-    const f = 1 / Math.tan(fovY / 2);
-    const nf = 1 / (near - far);
-    return new Float32Array([
-        f / aspect, 0, 0, 0,
-        0, f, 0, 0,
-        0, 0, (far + near) * nf, -1,
-        0, 0, 2 * far * near * nf, 0
-    ]);
-}
-
-function lookAt(eye, target, up) {
-    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    const norm = a => { const l = Math.hypot(...a) || 1; return a.map(x => x / l); };
-
-    const z = norm(sub(eye, target));
-    const x = norm(cross(up, z));
-    const y = cross(z, x);
-
-    return new Float32Array([
-        x[0], y[0], z[0], 0,
-        x[1], y[1], z[1], 0,
-        x[2], y[2], z[2], 0,
-        -dot(x, eye), -dot(y, eye), -dot(z, eye), 1
-    ]);
-}
-
-function multiply(a, b) {
-    const out = new Float32Array(16);
-    for (let c = 0; c < 4; c++) {
-        for (let r = 0; r < 4; r++) {
-            let sum = 0;
-            for (let k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
-            out[c * 4 + r] = sum;
-        }
-    }
-    return out;
-}
-
-function project(m, p, width, height) {
-    const x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
-    const y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
-    const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
-    return [(x / w * 0.5 + 0.5) * width, (1 - (y / w * 0.5 + 0.5)) * height];
-}
-
-const hexToLinear = hex => {
-    const n = parseInt(hex.replace("#", ""), 16);
-    return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(c => Math.pow(c / 255, 2.2));
-};
-
-
-// ===================================
-// SCENE
-// ===================================
-
-let scene = null;     // filled in once the model has loaded
-
-// Camera state
-let yaw = START_YAW * Math.PI / 180;
-let pitch = START_PITCH * Math.PI / 180;
-let zoom = 1;
-
-async function initScene() {
-
-    if (!gl) throw new Error("WebGL 2 isn't available in this browser.");
-
-    // ---- Load the model ----
-    let response;
-    try {
-        response = await fetch(MODEL_SRC);
-    } catch (error) {
-        throw new Error(
-            "Couldn't load " + MODEL_SRC + ". If you opened this file directly, " +
-            "serve the folder through a web server instead (for example: python3 -m http.server)."
-        );
-    }
-    if (!response.ok) throw new Error("Couldn't load " + MODEL_SRC + " (HTTP " + response.status + ").");
-
-    const fbx = parseFBX(await response.arrayBuffer());
-    const triangles = await loadTriangles(fbx);
-    const model = splitScreen(triangles.positions, triangles.normals);
-
-    // ---- Programs ----
-    const bodyProgram = createProgram(BODY_VERT, BODY_FRAG);
-    const screenProgram = createProgram(SCREEN_VERT, SCREEN_FRAG);
-
-    const bodyU = uniforms(bodyProgram, [
-        "uVP", "uCam", "uColour", "uScreenColour", "uScreenCentre", "uScreenLight"
-    ]);
-    const screenU = uniforms(screenProgram, [
-        "uVP", "uCam", "uVideo", "uWash", "uSvg", "uHasVideo", "uHasSvg", "uVideoScale",
-        "uInset", "uK", "uSvgHalf", "uHazeClear", "uHazeColour", "uHazeRadius",
-        "uHazeLod", "uGlass"
-    ]);
-
-    // ---- Geometry buffers ----
-    function makeVAO(program, buffers) {
-        const vao = gl.createVertexArray();
-        gl.bindVertexArray(vao);
-        for (const b of buffers) {
-            const buffer = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-            gl.bufferData(gl.ARRAY_BUFFER, b.data, gl.STATIC_DRAW);
-            const location = gl.getAttribLocation(program, b.name);
-            gl.enableVertexAttribArray(location);
-            gl.vertexAttribPointer(location, b.size, gl.FLOAT, false, b.stride || 0, b.offset || 0);
-        }
-        gl.bindVertexArray(null);
-        return vao;
-    }
-
-    const bodyVAO = makeVAO(bodyProgram, [
-        { name: "aPos", data: model.bodyPositions, size: 3 },
-        { name: "aNormal", data: model.bodyNormals, size: 3 }
-    ]);
-
-    // Screen: interleaved position (3) + uv (2)
-    const screenVAO = (() => {
-        const vao = gl.createVertexArray();
-        gl.bindVertexArray(vao);
-        const buffer = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-        gl.bufferData(gl.ARRAY_BUFFER, model.screenData, gl.STATIC_DRAW);
-        const aPos = gl.getAttribLocation(screenProgram, "aPos");
-        const aUV = gl.getAttribLocation(screenProgram, "aUV");
-        gl.enableVertexAttribArray(aPos);
-        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 20, 0);
-        gl.enableVertexAttribArray(aUV);
-        gl.vertexAttribPointer(aUV, 2, gl.FLOAT, false, 20, 12);
-        gl.bindVertexArray(null);
-        return vao;
-    })();
-
-    // ---- Textures ----
+    // Texture settings
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    function makeTexture(unit, minFilter) {
-        const texture = gl.createTexture();
-        gl.activeTexture(gl.TEXTURE0 + unit);
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        // Placeholder pixel so sampling is always valid
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
-        return texture;
-    }
+    gl.uniform1i(gl.getUniformLocation(program, "uTex"), 0);
+    gl.uniform1f(gl.getUniformLocation(program, "uK"), barrelStrength());
 
-    makeTexture(0, gl.LINEAR_MIPMAP_LINEAR);   // video (mipmaps are used for the blur)
-    makeTexture(1, gl.LINEAR);                 // colour wash
-    makeTexture(2, gl.LINEAR_MIPMAP_LINEAR);   // SVG
-
-    // Bounding box corners (for placing the glow behind the TV)
-    const [x0, y0, z0] = model.bboxMin;
-    const [x1, y1, z1] = model.bboxMax;
-    const corners = [];
-    for (const x of [x0, x1]) for (const y of [y0, y1]) for (const z of [z0, z1]) corners.push([x, y, z]);
-
-    const target = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
-    const radius = Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2;
-
-    scene = {
-        model, bodyProgram, screenProgram, bodyU, screenU, bodyVAO, screenVAO,
-        corners, target, radius,
-        bodyCount: model.bodyPositions.length / 3,
-        screenCount: model.screenData.length / 5,
-        bodyColour: hexToLinear(BODY_COLOUR),
-        hasVideoTexture: false,
-        hasSvg: false,
-        svgAspect: 1,
-        videoWidth: 0,
-        lastVideoTime: -1
-    };
+    gl.clearColor(0, 0, 0, 0);
 }
 
+// Rasterise the SVG at the current display size and draw it warped
+function renderSvg() {
 
-// ===================================
-// SVG OVERLAY (drawn onto the screen, barrel-distorted in the shader)
-// ===================================
+    if (!warpReady) return;
 
-const sourceSvg = new Image();
+    try {
+
+        // Displayed width in CSS pixels, scaled for sharpness (capped for speed)
+        const cssWidth = svgCanvas.getBoundingClientRect().width || 512;
+        const dpr = window.devicePixelRatio || 1;
+        const w = Math.max(2, Math.min(Math.round(cssWidth * dpr * 1.5), 2048));
+        const h = Math.max(2, Math.round(w / svgAspect));
+
+        // Rasterise the vector SVG at that size
+        if (rasterCanvas.width !== w || rasterCanvas.height !== h) {
+            rasterCanvas.width = w;
+            rasterCanvas.height = h;
+        }
+        rasterCtx.clearRect(0, 0, w, h);
+        rasterCtx.drawImage(sourceSvg, 0, 0, w, h);
+
+        // Match the WebGL canvas to the raster
+        if (svgCanvas.width !== w || svgCanvas.height !== h) {
+            svgCanvas.width = w;
+            svgCanvas.height = h;
+        }
+        gl.viewport(0, 0, w, h);
+
+        // Upload (throws SecurityError if the SVG taints the canvas)
+        gl.texImage2D(
+            gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, rasterCanvas
+        );
+
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    } catch (error) {
+        showFallback(error);
+    }
+}
+
+// Load the SVG with CORS enabled so the canvas isn't tainted
 sourceSvg.crossOrigin = "anonymous";
 
-function uploadSvg() {
-
-    if (!scene || !sourceSvg.complete) return;
-
+sourceSvg.onload = () => {
     try {
-
         // SVGs without a width/height or viewBox may report 0 size
-        const naturalW = sourceSvg.naturalWidth || 300;
-        const naturalH = sourceSvg.naturalHeight || 150;
-        const aspect = naturalW / naturalH;
+        svgAspect = (sourceSvg.naturalWidth && sourceSvg.naturalHeight)
+            ? sourceSvg.naturalWidth / sourceSvg.naturalHeight
+            : 1;
 
-        // Rasterise the vector SVG at a good resolution
-        let w = 1024;
-        let h = Math.round(w / aspect);
-        if (h > 2048) { h = 2048; w = Math.round(h * aspect); }
-
-        const raster = document.createElement("canvas");
-        raster.width = Math.max(2, w);
-        raster.height = Math.max(2, h);
-        raster.getContext("2d").drawImage(sourceSvg, 0, 0, raster.width, raster.height);
-
-        gl.activeTexture(gl.TEXTURE2);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-        // Throws a SecurityError if the SVG taints the canvas
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, raster);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-        gl.generateMipmap(gl.TEXTURE_2D);
-
-        scene.svgAspect = aspect;
-        scene.hasSvg = true;
-
+        initWebGL();
+        warpReady = true;
+        renderSvg();
     } catch (error) {
-        console.warn("SVG overlay unavailable:", error);
-        scene.hasSvg = false;
+        showFallback(error);
     }
+};
+
+sourceSvg.onerror = () => showFallback("SVG failed to load with CORS");
+
+sourceSvg.src = SVG_SRC;
+
+// Re-render from the vector source whenever the screen size changes
+if ("ResizeObserver" in window) {
+    new ResizeObserver(() => renderSvg()).observe(tv);
+} else {
+    window.addEventListener("resize", renderSvg);
 }
-
-sourceSvg.onerror = () => console.warn("SVG failed to load:", SVG_SRC);
-
-
-// ===================================
-// DRAWING
-// ===================================
-
-function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(1, Math.round(glCanvas.clientWidth * dpr));
-    const h = Math.max(1, Math.round(glCanvas.clientHeight * dpr));
-    if (glCanvas.width !== w || glCanvas.height !== h) {
-        glCanvas.width = w;
-        glCanvas.height = h;
-    }
-}
-
-function videoScale(screenAspect) {
-
-    const videoAspect = (video.videoWidth && video.videoHeight)
-        ? video.videoWidth / video.videoHeight
-        : screenAspect;
-
-    let sx = 1, sy = 1;
-
-    if (SCREEN_FIT === "cover") {
-        if (videoAspect > screenAspect) sx = screenAspect / videoAspect;
-        else sy = videoAspect / screenAspect;
-    } else if (SCREEN_FIT === "contain") {
-        if (videoAspect > screenAspect) sy = videoAspect / screenAspect;
-        else sx = screenAspect / videoAspect;
-    }
-
-    return [sx, sy];
-}
-
-let videoErrorShown = false;
-
-function uploadVideoFrame() {
-
-    if (video.readyState < 2) return;
-    if (video.currentTime === scene.lastVideoTime && scene.hasVideoTexture) return;
-
-    try {
-        gl.activeTexture(gl.TEXTURE0);
-        // Throws a SecurityError if the video is cross-origin / opened from file://
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-        gl.generateMipmap(gl.TEXTURE_2D);
-        scene.hasVideoTexture = true;
-        scene.videoWidth = video.videoWidth;
-        scene.lastVideoTime = video.currentTime;
-    } catch (error) {
-        if (!videoErrorShown) {
-            videoErrorShown = true;
-            console.error("Couldn't use the video as a texture:", error);
-            showNotice(
-                "The video can't be shown on the TV. Serve this page through a web server " +
-                "(not file://), and host the video on the same site (or with CORS enabled)."
-            );
-        }
-    }
-}
-
-function draw() {
-
-    resize();
-
-    const width = glCanvas.width;
-    const height = glCanvas.height;
-    const cssW = glCanvas.clientWidth;
-    const cssH = glCanvas.clientHeight;
-
-    // ---- Camera ----
-    const fov = 30 * Math.PI / 180;
-    const aspect = width / height;
-    const fitFov = aspect >= 1 ? fov : 2 * Math.atan(Math.tan(fov / 2) * aspect);
-    const distance = (scene.radius / Math.sin(fitFov / 2)) / Math.min(Math.max(TV_SIZE, 0.1), 1) * zoom;
-
-    const eye = [
-        scene.target[0] + distance * Math.sin(yaw) * Math.cos(pitch),
-        scene.target[1] + distance * Math.sin(pitch),
-        scene.target[2] + distance * Math.cos(yaw) * Math.cos(pitch)
-    ];
-
-    const projection = perspective(fov, aspect, distance * 0.05, distance * 6);
-    const view = lookAt(eye, scene.target, [0, 1, 0]);
-    const vp = multiply(projection, view);
-
-    // ---- Draw ----
-    gl.viewport(0, 0, width, height);
-    gl.clearColor(0, 0, 0, 0);
-    gl.enable(gl.DEPTH_TEST);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
-    // Body
-    gl.useProgram(scene.bodyProgram);
-    gl.uniformMatrix4fv(scene.bodyU.uVP, false, vp);
-    gl.uniform3fv(scene.bodyU.uCam, eye);
-    gl.uniform3fv(scene.bodyU.uColour, scene.bodyColour);
-    gl.uniform3fv(scene.bodyU.uScreenColour, averageColour);
-    gl.uniform3fv(scene.bodyU.uScreenCentre, scene.model.screenCentre);
-    gl.uniform1f(scene.bodyU.uScreenLight, SCREEN_LIGHT);
-    gl.bindVertexArray(scene.bodyVAO);
-    gl.drawArrays(gl.TRIANGLES, 0, scene.bodyCount);
-
-    // Screen
-    const U = scene.screenU;
-    const screenAspect = scene.model.screenAspect;
-
-    gl.useProgram(scene.screenProgram);
-    gl.uniformMatrix4fv(U.uVP, false, vp);
-    gl.uniform3fv(U.uCam, eye);
-    gl.uniform1i(U.uVideo, 0);
-    gl.uniform1i(U.uWash, 1);
-    gl.uniform1i(U.uSvg, 2);
-    gl.uniform1f(U.uHasVideo, scene.hasVideoTexture ? 1 : 0);
-    gl.uniform1f(U.uHasSvg, scene.hasSvg && svgSize > 0 ? 1 : 0);
-    gl.uniform2fv(U.uVideoScale, videoScale(screenAspect));
-    gl.uniform1f(U.uInset, inset);
-    gl.uniform1f(U.uK, barrelStrength());
-    gl.uniform1f(U.uGlass, GLASS_REFLECTION);
-
-    // SVG box (fraction of the screen), kept inside the glass
-    let halfW = Math.max(svgSize, 1) / 200;
-    let halfH = halfW * screenAspect / scene.svgAspect;
-    if (halfH > 0.5) { halfW *= 0.5 / halfH; halfH = 0.5; }
-    gl.uniform2f(U.uSvgHalf, halfW, halfH);
-
-    // Haze (blur size is relative to a 640px-wide screen, like the original)
-    const hazeRadius = (hazeBlur / 640) * 0.5;
-    const radiusTexels = Math.max(1, hazeRadius * Math.max(scene.videoWidth, 64));
-    gl.uniform1f(U.uHazeClear, 1 - hazeCoverage / 100);
-    gl.uniform1f(U.uHazeColour, hazeColour);
-    gl.uniform1f(U.uHazeRadius, hazeRadius);
-    gl.uniform1f(U.uHazeLod, Math.max(0, Math.log2(radiusTexels) - 0.5));
-
-    gl.bindVertexArray(scene.screenVAO);
-    gl.drawArrays(gl.TRIANGLES, 0, scene.screenCount);
-    gl.bindVertexArray(null);
-
-    // ---- Glow: sit behind the TV, matching its outline on screen ----
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const corner of scene.corners) {
-        const [px, py] = project(vp, corner, cssW, cssH);
-        minX = Math.min(minX, px); maxX = Math.max(maxX, px);
-        minY = Math.min(minY, py); maxY = Math.max(maxY, py);
-    }
-
-    const glowScale = 0.95;
-    const gw = (maxX - minX) * glowScale;
-    const gh = (maxY - minY) * glowScale;
-
-    glowCanvas.style.left = ((minX + maxX) / 2 - gw / 2) + "px";
-    glowCanvas.style.top = ((minY + maxY) / 2 - gh / 2) + "px";
-    glowCanvas.style.width = gw + "px";
-    glowCanvas.style.height = gh + "px";
-    glowCanvas.style.visibility = "visible";
-}
-
-function frame() {
-
-    updateGlow();
-
-    if (scene) {
-
-        uploadVideoFrame();
-
-        if (washDirty) {
-            gl.activeTexture(gl.TEXTURE1);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tinyCanvas);
-            washDirty = false;
-        }
-
-        draw();
-    }
-
-    requestAnimationFrame(frame);
-}
-
-
-// ===================================
-// MOUSE / TOUCH: drag to rotate, scroll to zoom, double-click to reset
-// ===================================
-
-let dragging = false;
-let lastX = 0, lastY = 0;
-
-glCanvas.addEventListener("pointerdown", event => {
-    dragging = true;
-    lastX = event.clientX;
-    lastY = event.clientY;
-    glCanvas.setPointerCapture(event.pointerId);
-    glCanvas.classList.add("dragging");
-    if (video.paused) video.play().catch(() => {});
-});
-
-glCanvas.addEventListener("pointermove", event => {
-    if (!dragging) return;
-    yaw -= (event.clientX - lastX) * 0.006;
-    pitch += (event.clientY - lastY) * 0.006;
-    pitch = Math.max(-1.2, Math.min(1.2, pitch));
-    lastX = event.clientX;
-    lastY = event.clientY;
-});
-
-function stopDrag() {
-    dragging = false;
-    glCanvas.classList.remove("dragging");
-}
-
-glCanvas.addEventListener("pointerup", stopDrag);
-glCanvas.addEventListener("pointercancel", stopDrag);
-
-glCanvas.addEventListener("wheel", event => {
-    event.preventDefault();
-    zoom = Math.max(0.35, Math.min(2.5, zoom * (1 + event.deltaY * 0.001)));
-}, { passive: false });
-
-glCanvas.addEventListener("dblclick", () => {
-    yaw = START_YAW * Math.PI / 180;
-    pitch = START_PITCH * Math.PI / 180;
-    zoom = 1;
-});
-
-
-// ===================================
-// START
-// ===================================
-
-initScene()
-    .then(() => {
-        sourceSvg.onload = uploadSvg;
-        sourceSvg.src = SVG_SRC;
-        if (sourceSvg.complete) uploadSvg();
-    })
-    .catch(error => {
-        console.error(error);
-        showNotice(error.message);
-    });
-
-video.play().catch(() => {});
-
-requestAnimationFrame(frame);
 
 </script>
 
