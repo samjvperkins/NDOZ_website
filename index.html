@@ -156,6 +156,8 @@
 
     <video id="video" autoplay muted loop playsinline>
         <source src="video.mp4" type="video/mp4">
+        <!-- Fallback for browsers without H.264 support (optional file) -->
+        <source src="video.webm" type="video/webm">
     </video>
 
     <!-- Shown only if the video can't start or load -->
@@ -396,15 +398,26 @@ function startVideo() {
 video.addEventListener("playing", hideVideoMessage);
 
 // A failed <source> reports its error on the source, not on the video
-video.querySelector("source").addEventListener("error", () => {
+// With several <source> tags, each one that fails fires an error. Only when
+// the LAST one fails have all the options been tried.
+const videoSources = video.querySelectorAll("source");
+videoSources[videoSources.length - 1].addEventListener("error", () => {
     const h264 = video.canPlayType('video/mp4; codecs="avc1.640028, mp4a.40.2"');
-    console.error("video.mp4 could not be loaded. Browser H.264 support:",
+    console.error("No video source could be loaded. Browser H.264 support:",
         h264 || "none");
-    showVideoMessage(
-        "video.mp4 could not be loaded. Browser H.264 support: " +
-        (h264 || "none") + ". Check the file name/folder, and that the " +
-        "server supports byte-range requests."
-    );
+
+    if (!h264) {
+        showVideoMessage(
+            "This browser can't play H.264 video. Open the page in Chrome, " +
+            "Edge, Safari or standard Firefox, or add a video.webm file " +
+            "next to video.mp4."
+        );
+    } else {
+        showVideoMessage(
+            "The video could not be loaded. Check the file name and folder, " +
+            "and that the server supports byte-range requests."
+        );
+    }
 });
 
 video.addEventListener("error", () => {
